@@ -104,6 +104,8 @@
     - architecture: s390x
 - zani:
     - architecture: s390x
+- ziehrer:
+    - architecture: s390x
 
 #
 # buildds for the debian-ports archive
