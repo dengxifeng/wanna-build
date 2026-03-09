@@ -140,6 +140,8 @@
     - architecture: hppa
 - paladin:
     - architecture: hppa
+- panguru:
+    - architecture: hppa
 - paq:
     - architecture: hppa
 - parisc:
