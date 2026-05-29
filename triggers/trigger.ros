@@ -1,0 +1,132 @@
+#!/bin/bash
+# vim:set et ts=4 sw=4 ft=bash ai:
+
+# WARNING: This script works only for main (no contrib/non-free)
+
+ARCHIVE='ros'
+ARCHES="amd64"
+
+# Map each wanna-build suite (= ROS distro name) to its upstream Ubuntu
+# release that hosts the matching Sources. To add a new ROS distro,
+# append one entry here -- SUITES, the per-suite source filter, and the
+# Sources fetch URL are all derived from this map.
+declare -A ROS_BASE=(
+    [jazzy]=noble
+    # [humble]=jammy
+)
+SUITES="${!ROS_BASE[@]}"
+
+ROS_URL_BASE="http://packages.ros.org/ros2/ubuntu/dists"
+# Chroot contents are tied to the BUILD target (trixie), not to the ROS
+# distro, so these two URLs are shared across all suites.
+ROS_TRIXIE_URL="${ROS_URL_BASE}/trixie"
+DEBIAN_URL="https://mirrors.tuna.tsinghua.edu.cn/debian/dists/trixie"
+
+# Private repo holding binaries produced locally by buildd. Once
+# populated, its Packages file becomes the OVERLAY that tells
+# wanna-build which sources are already built (so they leave the
+# needs-build queue) and provides intra-ROS build-dependencies to
+# subsequent layers. Leave empty to disable -- the overlay stays empty
+# and every filtered source enters needs-build (current bootstrap mode).
+# Expected layout: <URL>/dists/<suite>/main/binary-<arch>/Packages.gz
+PRIVATE_REPO_URL=""
+
+. /srv/wanna-build/triggers/common
+
+exec >> /srv/wanna-build/logs/merge.$ARCHIVE.log 2>&1
+
+if [ -f /srv/wanna-build/NO-TRIGGERS -a -z "$1" ]
+then
+    echo Trigger for $ARCHIVE skipped due to NO-TRIGGERS, aborting. >&2
+    exit 0
+fi
+
+echo "`date`: Running trigger for $ARCHIVE ..."
+
+fetch() {
+    local url="$1"
+    local dest="$2"
+
+    mkdir -p "`dirname \"$dest\"`"
+    if ! curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$dest" "$url"
+    then
+        echo "Failed to fetch $url" >&2
+        return 1
+    fi
+}
+
+main() {
+    set -eE
+    trap cleanup ERR TERM HUP INT QUIT
+
+    ensure_lock
+    ensure_workdir
+
+    # Fetch the most recent Sources file. We deliberately do NOT fetch
+    # binary Packages from packages.ros.org: those binaries carry
+    # timestamp-suffixed versions which would make wanna-build skip every
+    # source as "binaries already overwritten". The overlay Packages are
+    # populated from PRIVATE_REPO_URL instead (or stay empty during
+    # bootstrap).
+    for suite in $SUITES
+    do
+        base="${ROS_BASE[$suite]}"
+        fetch "$ROS_URL_BASE/$base/main/source/Sources.gz" \
+              "$ARCHIVE_BASE/archive/$suite/main/source/Sources.gz"
+    done
+
+    for arch in $ARCHES
+    do
+        # Debian trixie base: Packages serve as the chroot contents
+        fetch "$DEBIAN_URL/main/binary-$arch/Packages.xz" \
+              "$ARCHIVE_BASE/archive-base/trixie/main/binary-$arch/Packages.xz"
+
+        # ROS trixie tooling (python3-catkin-pkg, python3-colcon-*,
+        # ros-dev-tools, ros-build-essential, ...). Required as chroot
+        # contents because ros-<distro>-ament-cmake-core (the root of the
+        # ament-cmake family) build-depends on python3-catkin-pkg-modules
+        # which exists only here; without it the whole dependency
+        # graph stays BD-Uninstallable.
+        fetch "$ROS_TRIXIE_URL/main/binary-$arch/Packages.gz" \
+              "$ARCHIVE_BASE/archive-base/ros-trixie/main/binary-$arch/Packages.gz"
+    done
+
+    for suite in $SUITES
+    do
+        # Only sources whose name starts with ros-<suite>- are imported.
+        pkg_filter="^ros-${suite}-"
+
+        SRC_RAW="$ARCHIVE_BASE/archive/$suite/main/source/Sources.gz"
+        SRC_FILT="Sources.$suite.filtered"
+        zcat "$SRC_RAW" | grep-dctrl -F Package -e "$pkg_filter" - > "$SRC_FILT"
+
+        # Overlay Packages: holds binaries already built (by us, in the
+        # private repo) for this suite. When the private repo is unset
+        # we leave it empty so every filtered source enters needs-build.
+        for arch in $ARCHES
+        do
+            PKG_FILT="Packages.$suite.$arch.filtered"
+            if [ -n "$PRIVATE_REPO_URL" ]
+            then
+                PKG_RAW="$ARCHIVE_BASE/archive/$suite/main/binary-$arch/Packages.gz"
+                fetch "$PRIVATE_REPO_URL/dists/$suite/main/binary-$arch/Packages.gz" \
+                      "$PKG_RAW"
+                zcat "$PKG_RAW" | grep-dctrl -F Package,Source -e "$pkg_filter" - > "$PKG_FILT"
+            else
+                : > "$PKG_FILT"
+            fi
+        done
+
+        SOURCES="$SRC_FILT"
+        PACKAGES="Packages.$suite.%ARCH%.filtered"
+        PACKAGES_BASE="$ARCHIVE_BASE/archive-base/trixie/main/binary-%ARCH%/Packages.xz $ARCHIVE_BASE/archive-base/ros-trixie/main/binary-%ARCH%/Packages.gz"
+
+        trigger_wb_update_with_secondary "$suite" "$ARCHES" \
+            "$PACKAGES_BASE" "$SOURCES" "$PACKAGES"
+    done
+
+    cleanup
+}
+
+main
+exit 0
